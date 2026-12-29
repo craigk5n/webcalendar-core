@@ -202,6 +202,26 @@ ICS;
         $this->assertContains('Book club (moved) @ 2026-04-06 20:00', $this->shown());
     }
 
+    public function testMovedOccurrenceThatCannotBeStoredKeepsItsOriginalDate(): void
+    {
+        // A host may index cal_uid site-wide (the WordPress plugin does). If
+        // another user already holds the moved copy's UID, its insert fails;
+        // the series must then keep the original date rather than lose the
+        // occurrence altogether.
+        $this->pdo->exec('CREATE UNIQUE INDEX host_uid ON webcal_entry (cal_uid)');
+        $other = new User('other', 'Other', 'User', 'other@example.com', false, true);
+        $this->importService->importIcal($this->ics(self::MOVED_APRIL), $other);
+
+        $result = $this->importService->importIcal($this->ics(self::MASTER, self::MOVED_APRIL), $this->user);
+
+        $this->assertSame(1, $result->importedCount);
+        $this->assertCount(1, $result->warnings);
+        $this->assertContains('Book club @ 2026-04-05 19:00', $this->shown());
+        $series = $this->repository->findByUidAndCreator('series-1', 'jdoe');
+        $this->assertNotNull($series);
+        $this->assertSame([], $series->recurrence()->exDate()->dates());
+    }
+
     public function testCancelledOccurrenceIsRemovedWithoutAnEventOfItsOwn(): void
     {
         $result = $this->importService->importIcal($this->ics(self::MASTER, self::CANCELLED_MAY), $this->user);

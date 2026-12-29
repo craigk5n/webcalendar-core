@@ -129,17 +129,20 @@ final class ImportService
 
         foreach (array_merge($series, $overrides) as $component) {
             try {
-                if ($component->getProperty('RECURRENCE-ID') !== null) {
+                // A moved occurrence takes its date out of the series only
+                // once the replacement is stored. Excluding first lost the
+                // occurrence whenever the insert failed (a host index that
+                // refuses the UID, say).
+                $isOverride = $component->getProperty('RECURRENCE-ID') !== null;
+                if ($isOverride && $this->isCancelled($component)) {
                     $this->excludeOverriddenOccurrence($component, $user);
-                    if ($this->isCancelled($component)) {
-                        // An earlier sync may have stored this occurrence
-                        // as moved; cancelled now, that copy goes too.
-                        $stale = $this->findOwnedByUid(self::localUid($component), $user);
-                        if ($stale !== null) {
-                            $this->eventRepository->delete($stale->id());
-                        }
-                        continue;
+                    // An earlier sync may have stored this occurrence as
+                    // moved; cancelled now, that copy goes too.
+                    $stale = $this->findOwnedByUid(self::localUid($component), $user);
+                    if ($stale !== null) {
+                        $this->eventRepository->delete($stale->id());
                     }
+                    continue;
                 }
 
                 $event = $this->attachOrganizer(
@@ -156,6 +159,9 @@ final class ImportService
                 if ($existingEvent !== null) {
                     if (!$updateExisting) {
                         $this->logger->debug('Skipping existing event', ['uid' => $event->uid()]);
+                        if ($isOverride) {
+                            $this->excludeOverriddenOccurrence($component, $user);
+                        }
                         $skipped++;
                         continue;
                     }
@@ -164,6 +170,9 @@ final class ImportService
                     // overwrites it rather than inserting a duplicate.
                     $saved = $event->withId($existingEvent->id());
                     $this->eventRepository->save($saved);
+                    if ($isOverride) {
+                        $this->excludeOverriddenOccurrence($component, $user);
+                    }
                     $this->logger->debug('Updated existing event', [
                         'uid' => $event->uid(),
                         'id' => $existingEvent->id()->value(),
@@ -182,6 +191,9 @@ final class ImportService
                 }
 
                 $this->eventRepository->create($event);
+                if ($isOverride) {
+                    $this->excludeOverriddenOccurrence($component, $user);
+                }
                 $imported++;
 
                 // Handle categories if present in the component and repo is available.

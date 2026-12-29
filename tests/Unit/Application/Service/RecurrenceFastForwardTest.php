@@ -17,8 +17,9 @@ use WebCalendar\Core\Domain\ValueObject\Recurrence;
 use WebCalendar\Core\Domain\ValueObject\RecurrenceRule;
 
 /**
- * expand() starts DAILY and WEEKLY generation just before the range rather
- * than at DTSTART, so a series' age no longer sets the cost of every view.
+ * expand() starts generation of every rule without COUNT just before the
+ * range rather than at DTSTART, so a series' age no longer sets the cost of
+ * every view; a COUNT series too long to reach the range is refused.
  * The shortcut must never change which occurrences come back: each case is
  * checked against an expansion over a range that starts at DTSTART (which
  * nothing can shorten), filtered to the window.
@@ -46,6 +47,16 @@ final class RecurrenceFastForwardTest extends TestCase
             'until before the window' => ['FREQ=WEEKLY;UNTIL=20250101T000000Z', '2016-01-01 09:00', '2026-03-01', '2026-03-31'],
             'window one day long' => ['FREQ=WEEKLY;INTERVAL=3;BYDAY=SA', '2013-06-01 10:00', '2026-03-14', '2026-03-14'],
             'window right after start' => ['FREQ=DAILY;INTERVAL=2', '2026-02-20 09:00', '2026-03-01', '2026-03-10'],
+            'daily with BYSETPOS' => ['FREQ=DAILY;BYSETPOS=1', '2001-01-01 09:00', '2026-03-01', '2026-03-31'],
+            'monthly from the 31st' => ['FREQ=MONTHLY', '2010-01-31 09:00', '2026-03-01', '2026-08-31'],
+            'monthly on the 31st' => ['FREQ=MONTHLY;BYMONTHDAY=31', '2009-05-31 09:00', '2026-01-01', '2026-12-31'],
+            'last weekday of the month' => ['FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1', '2005-07-29 17:00', '2026-03-01', '2026-05-31'],
+            'fifth Sunday every five months' => ['FREQ=MONTHLY;INTERVAL=5;BYDAY=5SU', '1999-01-31 10:00', '2026-01-01', '2027-12-31'],
+            'leap day' => ['FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29', '1988-02-29 08:00', '2028-02-01', '2028-02-29'],
+            'yearly from a leap day' => ['FREQ=YEARLY', '1992-02-29 08:00', '2026-01-01', '2028-12-31'],
+            'every day, as a yearly rule' => ['FREQ=YEARLY;BYMONTH=1,2,3,4,5,6,7,8,9,10,11,12;BYDAY=SU,MO,TU,WE,TH,FR,SA', '1990-06-15 09:00', '2026-03-01', '2026-03-31'],
+            'yearly by week number' => ['FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO', '1995-01-02 09:00', '2026-01-01', '2027-01-31'],
+            'every other year' => ['FREQ=YEARLY;INTERVAL=2;BYMONTH=6', '1983-06-10 09:00', '2026-01-01', '2029-12-31'],
         ];
     }
 
@@ -103,6 +114,66 @@ final class RecurrenceFastForwardTest extends TestCase
         $this->assertCount(31, $got);
         $this->assertSame('2026-03-01 09:00', $got[0]->getStart()->format('Y-m-d H:i'));
         $this->assertLessThan(0.5, $elapsed, 'cost must not grow with the series age');
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function expensiveSeries(): array
+    {
+        return [
+            'daily, huge COUNT, from 1800' => ['FREQ=DAILY;COUNT=2000000000', '1800-01-01 09:00'],
+            'daily, huge COUNT, from 1000' => ['FREQ=DAILY;COUNT=2000000000', '1000-01-01 09:00'],
+            'daily BYSETPOS from 1800' => ['FREQ=DAILY;BYSETPOS=1', '1800-01-01 09:00'],
+            'every day as a yearly rule from 1800' => [
+                'FREQ=YEARLY;BYMONTH=1,2,3,4,5,6,7,8,9,10,11,12;BYDAY=SU,MO,TU,WE,TH,FR,SA',
+                '1800-01-01 09:00',
+            ],
+            'every weekday as a monthly rule from 1000' => ['FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR', '1000-01-01 09:00'],
+        ];
+    }
+
+    #[DataProvider('expensiveSeries')]
+    public function testAnOldSeriesIsCheapToViewOrRefused(string $rule, string $start): void
+    {
+        $event = $this->series($rule, $start);
+
+        $t = microtime(true);
+        try {
+            $this->service->expand($event, $this->range('2027-01-01', '2027-01-31'));
+        } catch (\DomainException $e) {
+            $this->assertStringContainsString('too long', $e->getMessage());
+        }
+
+        $this->assertLessThan(0.5, microtime(true) - $t, 'cost must not grow with the series age');
+    }
+
+    public function testAHugeCountSeriesFromLongAgoIsRefused(): void
+    {
+        $this->expectException(\DomainException::class);
+
+        $this->service->expand(
+            $this->series('FREQ=DAILY;COUNT=2000000000', '1800-01-01 09:00'),
+            $this->range('2027-01-01', '2027-01-31')
+        );
+    }
+
+    public function testAShortFinishedCountSeriesFromLongAgoIsNotRefused(): void
+    {
+        foreach (['FREQ=WEEKLY;BYDAY=TU,TH;COUNT=12', 'FREQ=MONTHLY;BYDAY=2TU;COUNT=12', 'FREQ=DAILY;COUNT=30'] as $rule) {
+            $this->assertSame(
+                [],
+                $this->service->expand($this->series($rule, '1900-01-02 09:00'), $this->range('2027-01-01', '2027-01-31')),
+                $rule
+            );
+        }
+    }
+
+    public function testAnOldYearlyHolidayStillAppears(): void
+    {
+        $event = $this->series('FREQ=YEARLY;BYMONTH=7;BYMONTHDAY=4', '1776-07-04 12:00');
+
+        $got = $this->starts($this->service->expand($event, $this->range('2026-07-01', '2026-07-31')));
+
+        $this->assertSame(['2026-07-04 12:00'], $got);
     }
 
     private function series(string $rule, string $start, ?ExDate $exDate = null): Event
